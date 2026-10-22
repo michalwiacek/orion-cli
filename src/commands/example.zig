@@ -104,7 +104,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
 fn generateExampleFromFields(allocator: std.mem.Allocator, fields: []const []u8, mode: ExampleMode) !?[]u8 {
     if (fields.len == 0) return null;
 
-    var rendered: std.ArrayList([]u8) = .{};
+    var rendered: std.ArrayList([]u8) = .empty;
     defer {
         for (rendered.items) |line| allocator.free(line);
         rendered.deinit(allocator);
@@ -127,7 +127,7 @@ fn generateExampleFromFields(allocator: std.mem.Allocator, fields: []const []u8,
 
     if (rendered.items.len == 0) return null;
 
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.append(allocator, '{');
     for (rendered.items, 0..) |pair, idx| {
@@ -170,7 +170,7 @@ fn printYamlFromFlatJson(allocator: std.mem.Allocator, json_obj: []const u8) !vo
             .integer => |v| std.debug.print("{d}\n", .{v}),
             .float => |v| std.debug.print("{d}\n", .{v}),
             .bool => |v| std.debug.print("{s}\n", .{if (v) "true" else "false"}),
-            .array => |_| std.debug.print("[]\n", .{}),
+            .array => std.debug.print("[]\n", .{}),
             else => std.debug.print("{{}}\n", .{}),
         }
     }

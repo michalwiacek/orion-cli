@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 const app_config = @import("../config/config.zig");
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -93,7 +94,7 @@ fn runAdd(allocator: std.mem.Allocator, args: []const []const u8) !void {
             entry.profile.openapi_spec = try allocator.dupe(u8, v);
         }
     } else {
-        var list: std.ArrayList(app_config.ProfileEntry) = .{};
+        var list: std.ArrayList(app_config.ProfileEntry) = .empty;
         defer list.deinit(allocator);
         try list.appendSlice(allocator, cfg.profiles);
         try list.append(allocator, .{
@@ -139,7 +140,7 @@ fn runRemove(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     cfg.profiles[idx].deinit(allocator);
 
-    var list: std.ArrayList(app_config.ProfileEntry) = .{};
+    var list: std.ArrayList(app_config.ProfileEntry) = .empty;
     defer list.deinit(allocator);
     for (cfg.profiles, 0..) |entry, i| {
         if (i == idx) continue;
@@ -170,17 +171,17 @@ fn writableConfigPath(allocator: std.mem.Allocator) ![]u8 {
     if (try app_config.findProjectConfigPath(allocator)) |p| {
         return p;
     }
-    const cwd = try std.process.getCwdAlloc(allocator);
+    const cwd = try rt.getCwdAlloc(allocator);
     defer allocator.free(cwd);
     return std.fs.path.join(allocator, &.{ cwd, ".orion", "config.json" });
 }
 
 fn loadOrInitConfig(allocator: std.mem.Allocator, path: []const u8) !app_config.Config {
-    const file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
+    const file = rt.openFileAbsolute(path, .{}) catch |err| switch (err) {
         error.FileNotFound => return .{},
         else => return err,
     };
-    file.close();
+    rt.close(file);
     return app_config.loadConfigFile(allocator, path);
 }
 

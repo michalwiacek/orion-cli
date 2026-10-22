@@ -4,13 +4,13 @@ Thanks for considering a contribution.
 
 ## Development setup
 
-1. Install Zig `0.15.x`.
+1. Install Zig `0.17.x`.
 2. Clone the repo.
 3. Run:
 
 ```bash
 zig build
-zig test src/openapi_loader_integration_test.zig
+zig build test --summary all
 ```
 
 ## Pull requests

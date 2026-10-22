@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 const loader = @import("../openapi/loader.zig");
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
@@ -35,12 +36,12 @@ fn refresh(allocator: std.mem.Allocator) !void {
     const path = try cachePath(allocator, true);
     defer allocator.free(path);
 
-    const file = try std.fs.createFileAbsolute(path, .{ .truncate = true });
-    defer file.close();
+    const file = try rt.createFileAbsolute(path, .{ .truncate = true });
+    defer rt.close(file);
 
     const payload = try std.fmt.allocPrint(allocator, "{f}\n", .{std.json.fmt(ops.items, .{})});
     defer allocator.free(payload);
-    try file.writeAll(payload);
+    try rt.writeAll(file, payload);
 
     std.debug.print("Cache refreshed: {s}\n", .{path});
 }
@@ -49,16 +50,16 @@ fn show(allocator: std.mem.Allocator) !void {
     const path = try cachePath(allocator, false);
     defer allocator.free(path);
 
-    const file = std.fs.openFileAbsolute(path, .{}) catch |err| switch (err) {
+    const file = rt.openFileAbsolute(path, .{}) catch |err| switch (err) {
         error.FileNotFound => {
             std.debug.print("Cache is empty. Run: orion cache refresh\n", .{});
             return;
         },
         else => return err,
     };
-    defer file.close();
+    defer rt.close(file);
 
-    const bytes = try file.readToEndAlloc(allocator, 4 * 1024 * 1024);
+    const bytes = try rt.readToEndAlloc(file, allocator, 4 * 1024 * 1024);
     defer allocator.free(bytes);
     std.debug.print("{s}\n", .{bytes});
 }
@@ -76,11 +77,11 @@ pub fn cachePath(allocator: std.mem.Allocator, create_dir: bool) ![]u8 {
 fn ensureOrionDir(allocator: std.mem.Allocator) !?[]u8 {
     if (try findNearestOrionDir(allocator)) |existing| return existing;
 
-    const cwd = try std.process.getCwdAlloc(allocator);
+    const cwd = try rt.getCwdAlloc(allocator);
     defer allocator.free(cwd);
 
     const created = try std.fs.path.join(allocator, &.{ cwd, ".orion" });
-    std.fs.makeDirAbsolute(created) catch |err| switch (err) {
+    rt.makeDirAbsolute(created) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         error.AccessDenied, error.ReadOnlyFileSystem => {
             allocator.free(created);
@@ -95,7 +96,7 @@ fn ensureOrionDir(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
-    var cwd = try std.process.getCwdAlloc(allocator);
+    var cwd = try rt.getCwdAlloc(allocator);
     errdefer allocator.free(cwd);
 
     while (true) {
@@ -119,8 +120,8 @@ fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 fn dirExistsAbsolute(path: []const u8) bool {
-    var dir = std.fs.openDirAbsolute(path, .{}) catch return false;
-    dir.close();
+    const dir = rt.openDirAbsolute(path, .{}) catch return false;
+    rt.close(dir);
     return true;
 }
 

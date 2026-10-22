@@ -1,6 +1,9 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 const app_config = @import("../config/config.zig");
 const loader = @import("../openapi/loader.zig");
+const auth = @import("../auth/provider.zig");
+const auth_headers = @import("../auth/headers.zig");
 
 const OutputMode = enum {
     text,
@@ -11,7 +14,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (args.len < 1) {
         std.debug.print(
             \\Usage:
-            \\  orion curl <operation-id|url-or-path> [--param key=value] [--query key=value] [--body @file.json|json] [--method METHOD] [-k] [--curl-flag FLAG] [--pretty] [--output text|json] [-- ...]
+            \\  orion curl <operation-id|url-or-path> [--param key=value] [--query key=value] [--body @file.json|json] [--method METHOD] [-k] [--curl-flag FLAG] [--pretty] [--output text|json]
+            \\             [--profile NAME] [--header 'Name: value' ...] [--show-secrets] [-- ...]
             \\
             \\Examples:
             \\  orion curl get:/health
@@ -20,6 +24,10 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
             \\  orion curl get:/health -k
             \\  orion curl get:/health --pretty
             \\  orion curl get:/health -- --http1.1 --connect-timeout 5
+            \\  orion curl post:/api/graphql --profile dsp-uat --body @query.json
+            \\
+            \\Profile auth is rendered as shell expressions (${{VAR}}, $(cmd), $(orion auth value)),
+            \\so secrets never end up in the printed command. --show-secrets inlines resolved values.
             \\
         , .{});
         return;
@@ -32,7 +40,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     };
     defer parsed.deinit(allocator);
 
-    var loaded_cfg = try app_config.loadMerged(allocator);
+    const profile_name = try app_config.explicitProfileName(allocator, parsed.profile);
+    defer if (profile_name) |v| allocator.free(v);
+
+    var loaded_cfg = app_config.loadMergedWithProfile(allocator, profile_name) catch |err| {
+        printCurlError(err);
+        return;
+    };
     defer loaded_cfg.deinit(allocator);
 
     const resolved_target = resolveTarget(allocator, target, loaded_cfg.config.base_url, parsed) catch |err| {
@@ -60,7 +74,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const quoted_url = try shellSingleQuote(allocator, resolved_target.url);
     defer allocator.free(quoted_url);
 
-    var tokens: std.ArrayList([]u8) = .{};
+    var tokens: std.ArrayList([]u8) = .empty;
     defer {
         for (tokens.items) |t| allocator.free(t);
         tokens.deinit(allocator);
@@ -73,6 +87,20 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     try tokens.append(allocator, try allocator.dupe(u8, "-X"));
     try tokens.append(allocator, try allocator.dupe(u8, method_upper));
     try tokens.append(allocator, try allocator.dupe(u8, quoted_url));
+
+    var header_set = auth.buildRequestHeaders(allocator, loaded_cfg.config, resolved_target.url, parsed.headers, .{
+        .mode = if (parsed.show_secrets) .live else .shell,
+        .shell_profile = loaded_cfg.config.current_profile,
+    }) catch |err| {
+        printCurlError(err);
+        return;
+    };
+    defer header_set.deinit(allocator);
+
+    for (header_set.items.items) |h| {
+        try tokens.append(allocator, try allocator.dupe(u8, "-H"));
+        try tokens.append(allocator, try renderHeaderArg(allocator, h));
+    }
 
     if (body.slice) |payload| {
         if (!resolved_target.method.requestHasBody()) {
@@ -105,6 +133,22 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         std.debug.print("[ok] Generated ready-to-run curl command\n", .{});
         std.debug.print("{s}\n", .{rendered});
     }
+}
+
+fn renderHeaderArg(allocator: std.mem.Allocator, h: auth_headers.Header) ![]u8 {
+    if (!h.expr) {
+        const line = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ h.name, h.value });
+        defer allocator.free(line);
+        return shellSingleQuote(allocator, line);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '"');
+    try auth_headers.appendDoubleQuoteEscaped(allocator, &out, h.name);
+    try out.appendSlice(allocator, ": ");
+    try out.appendSlice(allocator, h.value);
+    try out.append(allocator, '"');
+    return out.toOwnedSlice(allocator);
 }
 
 fn trySuggestOperationId(allocator: std.mem.Allocator, wanted: []const u8) ?[]u8 {
@@ -144,8 +188,13 @@ const CallArgs = struct {
     path_params: []KeyValue,
     query_params: []KeyValue,
     curl_flags: [][]u8,
+    headers: [][]u8,
+    profile: ?[]const u8 = null,
+    show_secrets: bool = false,
 
     fn deinit(self: *CallArgs, allocator: std.mem.Allocator) void {
+        for (self.headers) |h| allocator.free(h);
+        allocator.free(self.headers);
         for (self.path_params) |kv| {
             allocator.free(kv.key);
             allocator.free(kv.value);
@@ -181,14 +230,19 @@ const ResolvedBody = struct {
 };
 
 fn parseCallArgs(allocator: std.mem.Allocator, args: []const []const u8) !CallArgs {
-    var path_params: std.ArrayList(KeyValue) = .{};
+    var path_params: std.ArrayList(KeyValue) = .empty;
     defer path_params.deinit(allocator);
 
-    var query_params: std.ArrayList(KeyValue) = .{};
+    var query_params: std.ArrayList(KeyValue) = .empty;
     defer query_params.deinit(allocator);
 
-    var curl_flags: std.ArrayList([]u8) = .{};
+    var curl_flags: std.ArrayList([]u8) = .empty;
     defer curl_flags.deinit(allocator);
+
+    var header_lines: std.ArrayList([]u8) = .empty;
+    defer header_lines.deinit(allocator);
+    var profile: ?[]const u8 = null;
+    var show_secrets = false;
 
     var method_override: ?[]const u8 = null;
     var body: ?[]const u8 = null;
@@ -239,6 +293,23 @@ fn parseCallArgs(allocator: std.mem.Allocator, args: []const []const u8) !CallAr
             try curl_flags.append(allocator, try allocator.dupe(u8, args[i]));
             continue;
         }
+        if (std.mem.eql(u8, arg, "--header") or std.mem.eql(u8, arg, "-H")) {
+            if (i + 1 >= args.len) return error.MissingHeaderValue;
+            i += 1;
+            _ = try auth_headers.parseHeaderLine(args[i]);
+            try header_lines.append(allocator, try allocator.dupe(u8, args[i]));
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--profile")) {
+            if (i + 1 >= args.len) return error.MissingProfileName;
+            i += 1;
+            profile = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--show-secrets")) {
+            show_secrets = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--pretty")) {
             pretty = true;
             continue;
@@ -271,6 +342,9 @@ fn parseCallArgs(allocator: std.mem.Allocator, args: []const []const u8) !CallAr
         .path_params = try path_params.toOwnedSlice(allocator),
         .query_params = try query_params.toOwnedSlice(allocator),
         .curl_flags = try curl_flags.toOwnedSlice(allocator),
+        .headers = try header_lines.toOwnedSlice(allocator),
+        .profile = profile,
+        .show_secrets = show_secrets,
     };
 }
 
@@ -379,7 +453,7 @@ fn appendQueryString(
     base: []const u8,
     query_params: []const KeyValue,
 ) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     try out.appendSlice(allocator, base);
@@ -400,7 +474,7 @@ fn fillPathTemplate(
     template: []const u8,
     params: []const KeyValue,
 ) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     var i: usize = 0;
@@ -475,9 +549,9 @@ fn resolveBody(allocator: std.mem.Allocator, raw_body: ?[]const u8) !ResolvedBod
 }
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
-    return file.readToEndAlloc(allocator, 8 * 1024 * 1024);
+    const file = try rt.openFileCwd(path, .{});
+    defer rt.close(file);
+    return rt.readToEndAlloc(file, allocator, 8 * 1024 * 1024);
 }
 
 fn toUpperOwned(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
@@ -487,7 +561,7 @@ fn toUpperOwned(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 fn shellSingleQuote(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     try out.append(allocator, '\'');
@@ -503,7 +577,7 @@ fn shellSingleQuote(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 }
 
 fn renderSingleLine(allocator: std.mem.Allocator, tokens: []const []u8) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     for (tokens, 0..) |t, idx| {
         if (idx != 0) try out.append(allocator, ' ');
@@ -513,7 +587,7 @@ fn renderSingleLine(allocator: std.mem.Allocator, tokens: []const []u8) ![]u8 {
 }
 
 fn renderPretty(allocator: std.mem.Allocator, tokens: []const []u8) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     if (tokens.len == 0) return allocator.dupe(u8, "");
     try out.appendSlice(allocator, tokens[0]);
@@ -545,6 +619,9 @@ fn printCurlError(err: anyerror) void {
         error.MissingOutputMode => std.debug.print("Missing output mode. Use --output text|json.\n", .{}),
         error.InvalidOutputMode => std.debug.print("Invalid output mode. Use --output text|json.\n", .{}),
         error.MethodDoesNotSupportBody => std.debug.print("HTTP method does not support request body.\n", .{}),
-        else => std.debug.print("Curl generation failed: {s}\n", .{@errorName(err)}),
+        else => if (auth.errorMessage(err)) |msg|
+            std.debug.print("{s}\n", .{msg})
+        else
+            std.debug.print("Curl generation failed: {s}\n", .{@errorName(err)}),
     }
 }

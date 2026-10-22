@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("rt.zig");
 
 const cmd_list = @import("commands/list.zig");
 const cmd_call = @import("commands/call.zig");
@@ -18,14 +19,13 @@ const cmd_cache = @import("commands/cache.zig");
 const cmd_plan = @import("commands/plan.zig");
 const cmd_plugin = @import("commands/plugin.zig");
 const cmd_interactive = @import("commands/interactive.zig");
+const cmd_auth = @import("commands/auth.zig");
 
-pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
+pub fn main(init: std.process.Init) !void {
+    rt.init(init);
+    const allocator = init.gpa;
 
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2) {
         try cmd_interactive.run(allocator, &.{});
@@ -68,6 +68,8 @@ pub fn main() !void {
         try cmd_plan.run(allocator, args[2..]);
     } else if (std.mem.eql(u8, command, "plugin")) {
         try cmd_plugin.run(allocator, args[2..]);
+    } else if (std.mem.eql(u8, command, "auth")) {
+        try cmd_auth.run(allocator, args[2..]);
     } else if (std.mem.eql(u8, command, "interactive")) {
         try cmd_interactive.run(allocator, args[2..]);
     } else if (isHttpAlias(command)) {
@@ -92,6 +94,7 @@ fn printHelp() void {
         \\  profile     Manage named profiles
         \\  use         Set current profile
         \\  current     Show active profile
+        \\  auth        Inspect profile auth, print/refresh tokens
         \\  search      Fuzzy search operations
         \\  example     Generate example payload from schema
         \\  explain     Explain operation flow
@@ -123,7 +126,7 @@ fn runHttpAlias(allocator: std.mem.Allocator, method: []const u8, args: []const 
 
     const target = args[0];
     const method_lc = lowerHttpMethod(method);
-    var forwarded: std.ArrayList([]u8) = .{};
+    var forwarded: std.ArrayList([]u8) = .empty;
     defer {
         for (forwarded.items) |arg| allocator.free(arg);
         forwarded.deinit(allocator);
@@ -146,7 +149,7 @@ fn runHttpAlias(allocator: std.mem.Allocator, method: []const u8, args: []const 
 
     for (args[1..]) |arg| try forwarded.append(allocator, try allocator.dupe(u8, arg));
 
-    var forwarded_const: std.ArrayList([]const u8) = .{};
+    var forwarded_const: std.ArrayList([]const u8) = .empty;
     defer forwarded_const.deinit(allocator);
     for (forwarded.items) |arg| try forwarded_const.append(allocator, arg);
 

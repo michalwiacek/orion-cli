@@ -1,5 +1,8 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 const http = @import("../http/client.zig");
+const app_config = @import("../config/config.zig");
+const auth = @import("../auth/provider.zig");
 
 const OutputMode = enum {
     text,
@@ -33,13 +36,14 @@ const Record = struct {
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (args.len == 0) {
-        std.debug.print("Usage: orion rerun <history-id> [--dry-run] [--output text|json]\n", .{});
+        std.debug.print("Usage: orion rerun <history-id> [--dry-run] [--output text|json] [--profile NAME]\n", .{});
         return;
     }
 
     var dry_run = false;
     var output: OutputMode = .text;
     var id_str: ?[]const u8 = null;
+    var profile_flag: ?[]const u8 = null;
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -52,6 +56,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
             if (i + 1 >= args.len) return error.MissingOutputMode;
             i += 1;
             if (std.mem.eql(u8, args[i], "json")) output = .json else if (std.mem.eql(u8, args[i], "text")) output = .text else return error.InvalidOutputMode;
+            continue;
+        }
+
+        if (std.mem.eql(u8, arg, "--profile")) {
+            if (i + 1 >= args.len) return error.MissingProfileName;
+            i += 1;
+            profile_flag = args[i];
             continue;
         }
 
@@ -110,8 +121,18 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         return;
     }
 
+    const profile_name = try app_config.explicitProfileName(allocator, profile_flag);
+    defer if (profile_name) |v| allocator.free(v);
+    var loaded_cfg = try app_config.loadMergedWithProfile(allocator, profile_name);
+    defer loaded_cfg.deinit(allocator);
+
     const content_type: ?[]const u8 = if (body != null) "application/json" else null;
-    const res = try http.request(allocator, method, record.url, if (body) |b| b else null, content_type);
+    var res = try send(allocator, loaded_cfg.config, method, record.url, body, content_type, false);
+    if (res.status == 401 and auth.isRefreshable(allocator, loaded_cfg.config)) {
+        allocator.free(res.body);
+        std.debug.print("[auth] 401 received, refreshing token and retrying once\n", .{});
+        res = try send(allocator, loaded_cfg.config, method, record.url, body, content_type, true);
+    }
     defer allocator.free(res.body);
 
     if (output == .json) {
@@ -137,20 +158,37 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 }
 
+fn send(
+    allocator: std.mem.Allocator,
+    cfg: app_config.Config,
+    method: std.http.Method,
+    url: []const u8,
+    body: ?[]const u8,
+    content_type: ?[]const u8,
+    force_refresh: bool,
+) !http.Response {
+    // History stores no headers; auth comes from the active profile (origin-checked).
+    var set = try auth.buildRequestHeaders(allocator, cfg, url, &.{}, .{ .force_refresh = force_refresh });
+    defer set.deinit(allocator);
+    const extra = try set.toHttpHeaders(allocator);
+    defer allocator.free(extra);
+    return http.requestWithHeaders(allocator, method, url, body, content_type, extra);
+}
+
 fn loadHistoryRecordById(allocator: std.mem.Allocator, wanted: usize) !?Record {
     const history_path = try historyFilePath(allocator);
     defer allocator.free(history_path);
 
-    const file = std.fs.openFileAbsolute(history_path, .{}) catch |err| switch (err) {
+    const file = rt.openFileAbsolute(history_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
-    defer file.close();
+    defer rt.close(file);
 
-    const bytes = try file.readToEndAlloc(allocator, 8 * 1024 * 1024);
+    const bytes = try rt.readToEndAlloc(file, allocator, 8 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var rows: std.ArrayList(RawRecord) = .{};
+    var rows: std.ArrayList(RawRecord) = .empty;
     defer rows.deinit(allocator);
 
     var line_it = std.mem.splitScalar(u8, bytes, '\n');
@@ -193,7 +231,7 @@ fn historyFilePath(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
-    var cwd = try std.process.getCwdAlloc(allocator);
+    var cwd = try rt.getCwdAlloc(allocator);
     errdefer allocator.free(cwd);
 
     while (true) {
@@ -217,7 +255,7 @@ fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 fn dirExistsAbsolute(path: []const u8) bool {
-    var dir = std.fs.openDirAbsolute(path, .{}) catch return false;
-    dir.close();
+    const dir = rt.openDirAbsolute(path, .{}) catch return false;
+    rt.close(dir);
     return true;
 }

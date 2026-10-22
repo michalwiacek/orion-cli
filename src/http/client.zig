@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 
 pub const Response = struct {
     status: u16,
@@ -12,25 +13,43 @@ pub fn request(
     body: ?[]const u8,
     content_type: ?[]const u8,
 ) !Response {
+    return requestWithHeaders(allocator, method, url, body, content_type, &.{});
+}
+
+pub fn requestWithHeaders(
+    allocator: std.mem.Allocator,
+    method: std.http.Method,
+    url: []const u8,
+    body: ?[]const u8,
+    content_type: ?[]const u8,
+    extra: []const std.http.Header,
+) !Response {
     if (body != null and !method.requestHasBody()) return error.MethodDoesNotSupportBody;
 
-    var client: std.http.Client = .{ .allocator = allocator };
+    var client: std.http.Client = .{ .allocator = allocator, .io = rt.io() };
     defer client.deinit();
 
     const uri = try std.Uri.parse(url);
 
-    var headers: [2]std.http.Header = .{
-        .{ .name = "accept-encoding", .value = "identity" },
-        .{ .name = "content-type", .value = "" },
-    };
-    var headers_len: usize = 1;
-    if (content_type) |ct| {
-        headers[1].value = ct;
-        headers_len = 2;
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    defer headers.deinit(allocator);
+    try headers.append(allocator, .{ .name = "accept-encoding", .value = "identity" });
+    if (content_type) |ct| try headers.append(allocator, .{ .name = "content-type", .value = ct });
+    for (extra) |h| {
+        // Caller-supplied headers override the defaults above.
+        var replaced = false;
+        for (headers.items) |*existing| {
+            if (std.ascii.eqlIgnoreCase(existing.name, h.name)) {
+                existing.value = h.value;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) try headers.append(allocator, h);
     }
 
     var req = try client.request(method, uri, .{
-        .extra_headers = headers[0..headers_len],
+        .extra_headers = headers.items,
     });
     defer req.deinit();
 
@@ -56,7 +75,7 @@ pub fn request(
     const response_body = try body_reader.allocRemaining(allocator, .unlimited);
 
     return .{
-        .status = @intFromEnum(response.head.status),
+        .status = @backingInt(response.head.status),
         .body = response_body,
     };
 }
