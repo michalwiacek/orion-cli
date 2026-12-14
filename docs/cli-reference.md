@@ -12,7 +12,8 @@ This document is the command reference for `orion`.
 - `orion config [--output text|json]`
 - `orion doctor [--output text|json]`
 - `orion history [--limit N] [--output text|json]`
-- `orion rerun <history-id> [--dry-run] [--output text|json]`
+- `orion rerun <history-id> [--dry-run] [--output text|json] [--profile NAME]`
+- `orion auth status|token|value|header|login|logout [--profile NAME]`
 - `orion profile list [--output json]`
 - `orion profile add <name> [--base-url URL] [--spec PATH]`
 - `orion profile remove <name>`
@@ -115,6 +116,7 @@ Syntax:
 orion call <operation-id|url-or-path> [--param key=value] [--query key=value] [--body @file.json|json] [--method METHOD]
            [--use NAME] [--save NAME] [--example] [--dry-run] [--explain] [--output text|json]
            [--no-auto-body] [--no-body-cache] [--show-body-source]
+           [--profile NAME] [--header 'Name: value' ...]
 ```
 
 Flags:
@@ -132,9 +134,13 @@ Flags:
 - `--no-body-cache`: disable reading/writing remembered body history
 - `--show-body-source`: include source label (`explicit`, `cache`, `generated`, etc.)
 - `--output text|json`: output format
+- `--profile NAME`: use this profile for this call (also `ORION_PROFILE`)
+- `--header 'Name: value'` / `-H`: extra header, overrides profile headers and auth (repeatable)
 
 Behavior notes:
 
+- profile `headers` / `auth` are attached only when the URL matches the profile `base_url` origin, see [auth.md](./auth.md)
+- with OAuth2 auth, a 401 triggers one token refresh and retry
 - if target is fuzzy text (not `method:/path`, not URL/path), Orion may resolve best operation id
 - body auto-fill order is explicit `--body` -> `--example` -> cached/generated from schema
 - successful operation-id calls may update `.orion/body_history.txt`
@@ -155,7 +161,8 @@ orion call --use login_admin --dry-run --explain
 Syntax:
 
 ```bash
-orion curl <operation-id|url-or-path> [--param key=value] [--query key=value] [--body @file.json|json] [--method METHOD] [-k] [--curl-flag FLAG] [--pretty] [--output text|json] [-- ...]
+orion curl <operation-id|url-or-path> [--param key=value] [--query key=value] [--body @file.json|json] [--method METHOD] [-k] [--curl-flag FLAG] [--pretty] [--output text|json]
+           [--profile NAME] [--header 'Name: value' ...] [--show-secrets] [-- ...]
 ```
 
 Flags:
@@ -166,6 +173,8 @@ Flags:
 - `--pretty`: multiline rendered command
 - `--`: pass remaining args directly to curl command builder
 - `--output text|json`
+- `--profile NAME`, `--header 'Name: value'` / `-H`: same as `call`
+- profile secrets are rendered as `${VAR}` / `$(cmd)` / `$(orion auth value)`; `--show-secrets` inlines them
 
 Examples:
 
@@ -226,6 +235,17 @@ Behavior:
 
 - replays request stored in call history
 - `--dry-run` prints reconstructed request without sending
+
+### `orion auth`
+
+Syntax:
+
+```bash
+orion auth status|token|value|header|login|logout [--profile NAME]
+```
+
+Inspects the active profile's auth, prints tokens or header values to stdout (for `$(...)` use),
+and manages the OAuth2 token cache. Full description: [auth.md](./auth.md).
 
 ### `orion profile`
 

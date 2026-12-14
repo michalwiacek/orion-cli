@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("rt.zig");
 const testing = std.testing;
 
 const cmd_profile = @import("commands/profile.zig");
@@ -16,10 +17,10 @@ const cmd_rerun = @import("commands/rerun.zig");
 const app_config = @import("config/config.zig");
 
 fn enterTmpDir(tmp: *testing.TmpDir, allocator: std.mem.Allocator) ![]u8 {
-    const prev = try std.process.getCwdAlloc(allocator);
-    const path = try tmp.dir.realpathAlloc(allocator, ".");
+    const prev = try rt.getCwdAlloc(allocator);
+    const path = try rt.dirRealpathAlloc(tmp.dir, allocator, ".");
     defer allocator.free(path);
-    try std.posix.chdir(path);
+    try rt.setCwd(path);
     return prev;
 }
 
@@ -62,12 +63,12 @@ fn writeOpenApi(tmp: *testing.TmpDir) !void {
         \\        '200':
         \\          description: OK
     ;
-    try tmp.dir.writeFile(.{ .sub_path = "openapi.remote.yaml", .data = spec });
+    try tmp.dir.writeFile(rt.io(), .{ .sub_path = "openapi.remote.yaml", .data = spec });
 }
 
 fn writeProjectConfig(tmp: *testing.TmpDir) !void {
-    try tmp.dir.makePath(".orion");
-    try tmp.dir.writeFile(.{
+    try tmp.dir.createDirPath(rt.io(), ".orion");
+    try tmp.dir.writeFile(rt.io(), .{
         .sub_path = ".orion/config.json",
         .data =
         \\{
@@ -84,7 +85,7 @@ test "e2e profile add/use/current" {
 
     const prev = try enterTmpDir(&tmp, testing.allocator);
     defer {
-        std.posix.chdir(prev) catch {};
+        rt.setCwd(prev) catch {};
         testing.allocator.free(prev);
     }
 
@@ -107,7 +108,7 @@ test "e2e example and call dry-run" {
 
     const prev = try enterTmpDir(&tmp, testing.allocator);
     defer {
-        std.posix.chdir(prev) catch {};
+        rt.setCwd(prev) catch {};
         testing.allocator.free(prev);
     }
 
@@ -124,7 +125,7 @@ test "e2e search and fuzzy call target" {
 
     const prev = try enterTmpDir(&tmp, testing.allocator);
     defer {
-        std.posix.chdir(prev) catch {};
+        rt.setCwd(prev) catch {};
         testing.allocator.free(prev);
     }
 
@@ -141,14 +142,14 @@ test "e2e cache refresh and offline list" {
 
     const prev = try enterTmpDir(&tmp, testing.allocator);
     defer {
-        std.posix.chdir(prev) catch {};
+        rt.setCwd(prev) catch {};
         testing.allocator.free(prev);
     }
 
     try writeOpenApi(&tmp);
     try writeProjectConfig(&tmp);
 
-    try cmd_cache.run(testing.allocator, &.{ "refresh" });
+    try cmd_cache.run(testing.allocator, &.{"refresh"});
     try cmd_list.run(testing.allocator, &.{ "--offline", "--output", "json" });
 }
 
@@ -158,7 +159,7 @@ test "e2e describe for-agent and explain" {
 
     const prev = try enterTmpDir(&tmp, testing.allocator);
     defer {
-        std.posix.chdir(prev) catch {};
+        rt.setCwd(prev) catch {};
         testing.allocator.free(prev);
     }
 
@@ -175,16 +176,16 @@ test "e2e history and rerun dry-run" {
 
     const prev = try enterTmpDir(&tmp, testing.allocator);
     defer {
-        std.posix.chdir(prev) catch {};
+        rt.setCwd(prev) catch {};
         testing.allocator.free(prev);
     }
 
     try writeOpenApi(&tmp);
     try writeProjectConfig(&tmp);
-    try tmp.dir.makePath(".orion");
+    try tmp.dir.createDirPath(rt.io(), ".orion");
 
     const record = "{\"ts_ms\":1,\"target\":\"get:/health\",\"method\":\"get\",\"url\":\"http://localhost:3333/health\",\"status\":200,\"body_source\":\"none\",\"body_b64\":null}\n";
-    try tmp.dir.writeFile(.{ .sub_path = ".orion/call_history.jsonl", .data = record });
+    try tmp.dir.writeFile(rt.io(), .{ .sub_path = ".orion/call_history.jsonl", .data = record });
 
     try cmd_history.run(testing.allocator, &.{ "--limit", "1", "--output", "json" });
     try cmd_rerun.run(testing.allocator, &.{ "1", "--dry-run", "--output", "json" });

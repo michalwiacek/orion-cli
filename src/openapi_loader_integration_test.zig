@@ -1,10 +1,11 @@
 const std = @import("std");
+const rt = @import("rt.zig");
 const testing = std.testing;
 const loader = @import("openapi/loader.zig");
 
 fn writeSpec(tmp: *testing.TmpDir, allocator: std.mem.Allocator, name: []const u8, data: []const u8) ![]u8 {
-    try tmp.dir.writeFile(.{ .sub_path = name, .data = data });
-    return try tmp.dir.realpathAlloc(allocator, name);
+    try tmp.dir.writeFile(rt.io(), .{ .sub_path = name, .data = data });
+    return try rt.dirRealpathAlloc(tmp.dir, allocator, name);
 }
 
 test "load operations from JSON OpenAPI" {

@@ -1,6 +1,8 @@
 const std = @import("std");
 const app_config = @import("../config/config.zig");
 const loader = @import("../openapi/loader.zig");
+const auth = @import("../auth/provider.zig");
+const secret = @import("../auth/secret.zig");
 
 const OutputMode = enum {
     text,
@@ -42,6 +44,22 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const has_base_url = loaded.config.base_url != null;
     const has_project_config = loaded.project_path != null;
 
+    var auth_type: []const u8 = "none";
+    var auth_spec: ?auth.ParsedSpec = null;
+    defer if (auth_spec) |*p| p.deinit();
+    if (loaded.config.auth_json) |raw| {
+        if (auth.parseSpec(allocator, raw)) |parsed| {
+            auth_spec = parsed;
+            auth_type = parsed.value.type;
+        } else |_| {
+            auth_type = "invalid";
+        }
+    }
+
+    // Project config tends to get committed: literal secrets there are a leak waiting to happen.
+    var literal_secrets: usize = 0;
+    if (loaded.project_path) |p| literal_secrets = countLiteralSecrets(allocator, p) catch 0;
+
     if (output == .json) {
         const Json = struct {
             global_config_path: []const u8,
@@ -51,6 +69,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
             spec_path: ?[]const u8,
             spec_load_ok: bool,
             operations_count: usize,
+            auth_type: []const u8,
+            project_literal_secrets: usize,
         };
 
         std.debug.print("{f}\n", .{std.json.fmt(Json{
@@ -61,6 +81,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
             .spec_path = spec_path,
             .spec_load_ok = spec_load_ok,
             .operations_count = operations_count,
+            .auth_type = auth_type,
+            .project_literal_secrets = literal_secrets,
         }, .{})});
         return;
     }
@@ -72,4 +94,35 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     std.debug.print("  spec path: {s}\n", .{if (spec_path) |p| p else "unresolved"});
     std.debug.print("  spec parse: {s}\n", .{if (spec_load_ok) "ok" else "failed"});
     std.debug.print("  operations: {d}\n", .{operations_count});
+    std.debug.print("  auth: {s}\n", .{auth_type});
+    if (literal_secrets > 0) {
+        std.debug.print(
+            "  [warn] {d} literal secret(s) in project config {s}; use env:VAR or cmd:... instead\n",
+            .{ literal_secrets, loaded.project_path.? },
+        );
+    }
+}
+
+fn countLiteralSecrets(allocator: std.mem.Allocator, project_path: []const u8) !usize {
+    var cfg = try app_config.loadConfigFile(allocator, project_path);
+    defer cfg.deinit(allocator);
+
+    var count: usize = 0;
+    count += try literalSecretsIn(allocator, cfg.auth_json);
+    for (cfg.profiles) |entry| count += try literalSecretsIn(allocator, entry.profile.auth_json);
+    return count;
+}
+
+fn literalSecretsIn(allocator: std.mem.Allocator, auth_json: ?[]const u8) !usize {
+    const raw = auth_json orelse return 0;
+    var parsed = auth.parseSpec(allocator, raw) catch return 0;
+    defer parsed.deinit();
+    const spec = parsed.value;
+
+    var count: usize = 0;
+    for ([_]?[]const u8{ spec.token, spec.value, spec.client_secret }) |maybe| {
+        const v = maybe orelse continue;
+        if (secret.kindOf(v) == .literal) count += 1;
+    }
+    return count;
 }

@@ -8,7 +8,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 
     var output_json = false;
-    var goal_parts: std.ArrayList([]const u8) = .{};
+    var goal_parts: std.ArrayList([]const u8) = .empty;
     defer goal_parts.deinit(allocator);
 
     var i: usize = 0;
@@ -41,7 +41,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     defer ops.deinit(allocator);
 
     const Candidate = struct { score: usize, id: []const u8, summary: ?[]const u8 };
-    var cands: std.ArrayList(Candidate) = .{};
+    var cands: std.ArrayList(Candidate) = .empty;
     defer cands.deinit(allocator);
 
     for (ops.items) |op| {

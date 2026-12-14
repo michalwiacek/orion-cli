@@ -1,7 +1,10 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 const http = @import("../http/client.zig");
 const app_config = @import("../config/config.zig");
 const loader = @import("../openapi/loader.zig");
+const auth = @import("../auth/provider.zig");
+const auth_headers = @import("../auth/headers.zig");
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (args.len == 0) {
@@ -34,7 +37,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         };
     }
 
-    var loaded_cfg = try app_config.loadMerged(allocator);
+    const profile_name = try app_config.explicitProfileName(allocator, parsed.profile);
+    defer if (profile_name) |v| allocator.free(v);
+
+    var loaded_cfg = app_config.loadMergedWithProfile(allocator, profile_name) catch |err| {
+        printCallError(err);
+        return;
+    };
     defer loaded_cfg.deinit(allocator);
 
     const resolved_target = resolveTarget(allocator, target, loaded_cfg.config.base_url, parsed) catch |err| {
@@ -82,8 +91,22 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         }
     }
 
-    if (parsed.explain) {
-        printExplain(target, resolved_target, parsed, body_source);
+    if (parsed.explain or parsed.dry_run) {
+        var described = auth.buildRequestHeaders(allocator, loaded_cfg.config, resolved_target.url, parsed.headers, .{ .mode = .describe }) catch |err| {
+            printCallError(err);
+            return;
+        };
+        defer described.deinit(allocator);
+
+        if (parsed.explain) {
+            printExplain(target, resolved_target, parsed, body_source);
+            std.debug.print("  profile: {s}\n", .{loaded_cfg.config.current_profile orelse "(none)"});
+            std.debug.print("  headers: {d}\n", .{described.items.items.len});
+            auth_headers.printForHumans(described);
+        } else if (described.items.items.len > 0) {
+            std.debug.print("Headers:\n", .{});
+            auth_headers.printForHumans(described);
+        }
     }
 
     if (parsed.dry_run) {
@@ -96,16 +119,18 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
     const content_type: ?[]const u8 = if (body.slice != null) "application/json" else null;
 
-    const res = http.request(
-        allocator,
-        resolved_target.method,
-        resolved_target.url,
-        body.slice,
-        content_type,
-    ) catch |err| {
+    var res = sendWithAuth(allocator, loaded_cfg.config, resolved_target, body.slice, content_type, parsed.headers, false) catch |err| {
         printCallError(err);
         return;
     };
+    if (res.status == 401 and auth.isRefreshable(allocator, loaded_cfg.config)) {
+        allocator.free(res.body);
+        std.debug.print("[auth] 401 received, refreshing token and retrying once\n", .{});
+        res = sendWithAuth(allocator, loaded_cfg.config, resolved_target, body.slice, content_type, parsed.headers, true) catch |err| {
+            printCallError(err);
+            return;
+        };
+    }
     defer allocator.free(res.body);
 
     if (parsed.output == .json) {
@@ -128,6 +153,22 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     }
 }
 
+fn sendWithAuth(
+    allocator: std.mem.Allocator,
+    cfg: app_config.Config,
+    target: ResolvedTarget,
+    body: ?[]const u8,
+    content_type: ?[]const u8,
+    cli_headers: []const []const u8,
+    force_refresh: bool,
+) !http.Response {
+    var set = try auth.buildRequestHeaders(allocator, cfg, target.url, cli_headers, .{ .force_refresh = force_refresh });
+    defer set.deinit(allocator);
+    const extra = try set.toHttpHeaders(allocator);
+    defer allocator.free(extra);
+    return http.requestWithHeaders(allocator, target.method, target.url, body, content_type, extra);
+}
+
 fn trySuggestOperationId(allocator: std.mem.Allocator, target: []const u8) ?[]u8 {
     return resolveFuzzyOperationId(allocator, target) catch null;
 }
@@ -143,6 +184,7 @@ const CallArgs = struct {
     body: ?[]u8 = null,
     use_name: ?[]u8 = null,
     save_name: ?[]u8 = null,
+    profile: ?[]u8 = null,
     use_example: bool = false,
     no_auto_body: bool = false,
     no_body_cache: bool = false,
@@ -152,9 +194,13 @@ const CallArgs = struct {
     output: OutputMode = .text,
     path_params: []KeyValue,
     query_params: []KeyValue,
+    headers: [][]u8 = &.{},
 
     fn deinit(self: *CallArgs, allocator: std.mem.Allocator) void {
         if (self.target) |v| allocator.free(v);
+        if (self.profile) |v| allocator.free(v);
+        for (self.headers) |h| allocator.free(h);
+        allocator.free(self.headers);
         if (self.method_override) |v| allocator.free(v);
         if (self.body) |v| allocator.free(v);
         if (self.use_name) |v| allocator.free(v);
@@ -226,11 +272,14 @@ const RawKeyValue = struct {
 };
 
 fn parseCallArgs(allocator: std.mem.Allocator, args: []const []const u8) !CallArgs {
-    var path_params: std.ArrayList(KeyValue) = .{};
+    var path_params: std.ArrayList(KeyValue) = .empty;
     defer path_params.deinit(allocator);
 
-    var query_params: std.ArrayList(KeyValue) = .{};
+    var query_params: std.ArrayList(KeyValue) = .empty;
     defer query_params.deinit(allocator);
+
+    var header_lines: std.ArrayList([]u8) = .empty;
+    defer header_lines.deinit(allocator);
 
     var out: CallArgs = .{
         .path_params = &.{},
@@ -267,6 +316,20 @@ fn parseCallArgs(allocator: std.mem.Allocator, args: []const []const u8) !CallAr
             i += 1;
             if (out.method_override) |old| allocator.free(old);
             out.method_override = try allocator.dupe(u8, args[i]);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--header") or std.mem.eql(u8, arg, "-H")) {
+            if (i + 1 >= args.len) return error.MissingHeaderValue;
+            i += 1;
+            _ = try auth_headers.parseHeaderLine(args[i]);
+            try header_lines.append(allocator, try allocator.dupe(u8, args[i]));
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--profile")) {
+            if (i + 1 >= args.len) return error.MissingProfileName;
+            i += 1;
+            if (out.profile) |old| allocator.free(old);
+            out.profile = try allocator.dupe(u8, args[i]);
             continue;
         }
         if (std.mem.eql(u8, arg, "--use")) {
@@ -327,6 +390,7 @@ fn parseCallArgs(allocator: std.mem.Allocator, args: []const []const u8) !CallAr
 
     out.path_params = try path_params.toOwnedSlice(allocator);
     out.query_params = try query_params.toOwnedSlice(allocator);
+    out.headers = try header_lines.toOwnedSlice(allocator);
     return out;
 }
 
@@ -334,10 +398,10 @@ fn applyPreset(allocator: std.mem.Allocator, parsed: *CallArgs, name: []const u8
     const preset_path = try presetFilePath(allocator, name, false);
     defer allocator.free(preset_path);
 
-    const file = try std.fs.openFileAbsolute(preset_path, .{});
-    defer file.close();
+    const file = try rt.openFileAbsolute(preset_path, .{});
+    defer rt.close(file);
 
-    const bytes = try file.readToEndAlloc(allocator, 1024 * 1024);
+    const bytes = try rt.readToEndAlloc(file, allocator, 1024 * 1024);
     defer allocator.free(bytes);
 
     const parsed_json = try std.json.parseFromSlice(PresetRaw, allocator, bytes, .{ .ignore_unknown_fields = true });
@@ -394,15 +458,15 @@ fn savePreset(allocator: std.mem.Allocator, parsed: CallArgs, name: []const u8) 
     }, .{})});
     defer allocator.free(json_text);
 
-    const file = try std.fs.createFileAbsolute(preset_path, .{ .truncate = true });
-    defer file.close();
-    try file.writeAll(json_text);
+    const file = try rt.createFileAbsolute(preset_path, .{ .truncate = true });
+    defer rt.close(file);
+    try rt.writeAll(file, json_text);
 
     std.debug.print("Saved preset: {s}\n", .{name});
 }
 
 fn cloneRawKeyValues(allocator: std.mem.Allocator, values: []RawKeyValue) ![]KeyValue {
-    var out: std.ArrayList(KeyValue) = .{};
+    var out: std.ArrayList(KeyValue) = .empty;
     defer out.deinit(allocator);
 
     for (values) |kv| {
@@ -426,7 +490,7 @@ fn presetFilePath(allocator: std.mem.Allocator, name: []const u8, create_dirs: b
     defer allocator.free(presets_dir);
 
     if (create_dirs) {
-        std.fs.makeDirAbsolute(presets_dir) catch |err| switch (err) {
+        rt.makeDirAbsolute(presets_dir) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
         };
@@ -590,7 +654,7 @@ fn appendQueryString(
     base: []const u8,
     query_params: []const KeyValue,
 ) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     try out.appendSlice(allocator, base);
@@ -611,7 +675,7 @@ fn fillPathTemplate(
     template: []const u8,
     params: []const KeyValue,
 ) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     var i: usize = 0;
@@ -711,7 +775,7 @@ fn autoBodyForOperation(allocator: std.mem.Allocator, operation_id: []const u8, 
 fn generateBodyFromFields(allocator: std.mem.Allocator, fields: []const []u8) !?[]u8 {
     if (fields.len == 0) return null;
 
-    var rendered: std.ArrayList([]u8) = .{};
+    var rendered: std.ArrayList([]u8) = .empty;
     defer {
         for (rendered.items) |line| allocator.free(line);
         rendered.deinit(allocator);
@@ -734,7 +798,7 @@ fn generateBodyFromFields(allocator: std.mem.Allocator, fields: []const []u8) !?
 
     if (rendered.items.len == 0) return null;
 
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     try out.append(allocator, '{');
     for (rendered.items, 0..) |pair, idx| {
@@ -774,12 +838,11 @@ fn rememberSuccessfulBody(allocator: std.mem.Allocator, operation_id: []const u8
     defer allocator.free(encoded);
     _ = std.base64.standard.Encoder.encode(encoded, body);
 
-    const file = try std.fs.createFileAbsolute(cache_path, .{ .truncate = false, .read = false });
-    defer file.close();
-    try file.seekFromEnd(0);
+    const file = try rt.createFileAbsolute(cache_path, .{ .truncate = false, .read = false });
+    defer rt.close(file);
     const line = try std.fmt.allocPrint(allocator, "{s}\t{s}\n", .{ operation_id, encoded });
     defer allocator.free(line);
-    try file.writeAll(line);
+    try rt.appendAll(file, line);
 }
 
 fn loadRememberedBody(allocator: std.mem.Allocator, operation_id: []const u8) !?[]u8 {
@@ -789,13 +852,13 @@ fn loadRememberedBody(allocator: std.mem.Allocator, operation_id: []const u8) !?
     const cache_path = try std.fs.path.join(allocator, &.{ orion_dir, "body_history.txt" });
     defer allocator.free(cache_path);
 
-    const file = std.fs.openFileAbsolute(cache_path, .{}) catch |err| switch (err) {
+    const file = rt.openFileAbsolute(cache_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
-    defer file.close();
+    defer rt.close(file);
 
-    const content = try file.readToEndAlloc(allocator, 4 * 1024 * 1024);
+    const content = try rt.readToEndAlloc(file, allocator, 4 * 1024 * 1024);
     defer allocator.free(content);
 
     var last_encoded: ?[]const u8 = null;
@@ -848,7 +911,7 @@ fn appendCallHistory(allocator: std.mem.Allocator, entry: HistoryEntryInput) !vo
     };
 
     const line = try std.fmt.allocPrint(allocator, "{f}\n", .{std.json.fmt(Record{
-        .ts_ms = std.time.milliTimestamp(),
+        .ts_ms = rt.milliTimestamp(),
         .target = entry.target,
         .method = entry.method,
         .url = entry.url,
@@ -858,14 +921,13 @@ fn appendCallHistory(allocator: std.mem.Allocator, entry: HistoryEntryInput) !vo
     }, .{})});
     defer allocator.free(line);
 
-    const file = try std.fs.createFileAbsolute(path, .{ .truncate = false, .read = false });
-    defer file.close();
-    try file.seekFromEnd(0);
-    try file.writeAll(line);
+    const file = try rt.createFileAbsolute(path, .{ .truncate = false, .read = false });
+    defer rt.close(file);
+    try rt.appendAll(file, line);
 }
 
 fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
-    var cwd = try std.process.getCwdAlloc(allocator);
+    var cwd = try rt.getCwdAlloc(allocator);
     errdefer allocator.free(cwd);
 
     while (true) {
@@ -891,11 +953,11 @@ fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
 fn ensureOrionDirForState(allocator: std.mem.Allocator) !?[]u8 {
     if (try findNearestOrionDir(allocator)) |existing| return existing;
 
-    const cwd = try std.process.getCwdAlloc(allocator);
+    const cwd = try rt.getCwdAlloc(allocator);
     defer allocator.free(cwd);
 
     const created = try std.fs.path.join(allocator, &.{ cwd, ".orion" });
-    std.fs.makeDirAbsolute(created) catch |err| switch (err) {
+    rt.makeDirAbsolute(created) catch |err| switch (err) {
         error.PathAlreadyExists => {},
         error.AccessDenied, error.ReadOnlyFileSystem => {
             allocator.free(created);
@@ -910,8 +972,8 @@ fn ensureOrionDirForState(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 fn dirExistsAbsolute(path: []const u8) bool {
-    var dir = std.fs.openDirAbsolute(path, .{}) catch return false;
-    dir.close();
+    const dir = rt.openDirAbsolute(path, .{}) catch return false;
+    rt.close(dir);
     return true;
 }
 
@@ -926,9 +988,9 @@ fn bodySourceLabel(source: ?BodySource) []const u8 {
 }
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
-    return file.readToEndAlloc(allocator, 8 * 1024 * 1024);
+    const file = try rt.openFileCwd(path, .{});
+    defer rt.close(file);
+    return rt.readToEndAlloc(file, allocator, 8 * 1024 * 1024);
 }
 
 fn printUsage() void {
@@ -937,12 +999,14 @@ fn printUsage() void {
         \\  orion call <operation-id|url-or-path> [--param key=value] [--query key=value] [--body @file.json|json] [--method METHOD]
         \\            [--use NAME] [--save NAME] [--example] [--dry-run] [--explain] [--output text|json]
         \\            [--no-auto-body] [--no-body-cache] [--show-body-source]
+        \\            [--profile NAME] [--header 'Name: value' ...]
         \\
         \\Examples:
         \\  orion call get:/health
         \\  orion call get:/items/{{id}} --param id=123
         \\  orion call post:/auth/register --body '{{"email":"a@b.com","password":"x"}}'
         \\  orion call --use login_admin --dry-run --explain
+        \\  orion call get:/api/graphql --profile dsp-uat --header 'account_id: 187' --dry-run
         \\
     , .{});
 }
@@ -1036,6 +1100,9 @@ fn printCallError(err: anyerror) void {
         error.InvalidOutputMode => std.debug.print("Invalid output mode. Use --output text|json.\n", .{}),
         error.UnknownFlag => std.debug.print("Unknown call flag. Use `orion call` for usage.\n", .{}),
         error.MethodDoesNotSupportBody => std.debug.print("HTTP method does not support request body.\n", .{}),
-        else => std.debug.print("Call failed: {s}\n", .{@errorName(err)}),
+        else => if (auth.errorMessage(err)) |msg|
+            std.debug.print("{s}\n", .{msg})
+        else
+            std.debug.print("Call failed: {s}\n", .{@errorName(err)}),
     }
 }

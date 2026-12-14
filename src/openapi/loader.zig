@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 const app_config = @import("../config/config.zig");
 const operation = @import("../core/operation.zig");
 const yaml_native = @import("yaml_native.zig");
@@ -121,7 +122,7 @@ pub fn loadOperationsFromFile(
     const paths_val = root_obj.get("paths") orelse return error.InvalidOpenApiDocument;
     const paths_obj = asObject(paths_val) orelse return error.InvalidOpenApiDocument;
 
-    var items: std.ArrayList(operation.Operation) = .{};
+    var items: std.ArrayList(operation.Operation) = .empty;
     defer items.deinit(allocator);
 
     var it = paths_obj.iterator();
@@ -224,19 +225,19 @@ pub fn loadOperationDetailsFromFile(
         details.description = try allocator.dupe(u8, description);
     }
 
-    var parameters: std.ArrayList([]u8) = .{};
+    var parameters: std.ArrayList([]u8) = .empty;
     defer parameters.deinit(allocator);
 
-    var rb_content_types: std.ArrayList([]u8) = .{};
+    var rb_content_types: std.ArrayList([]u8) = .empty;
     defer rb_content_types.deinit(allocator);
 
-    var rb_schemas: std.ArrayList([]u8) = .{};
+    var rb_schemas: std.ArrayList([]u8) = .empty;
     defer rb_schemas.deinit(allocator);
 
-    var rb_fields: std.ArrayList([]u8) = .{};
+    var rb_fields: std.ArrayList([]u8) = .empty;
     defer rb_fields.deinit(allocator);
 
-    var responses: std.ArrayList([]u8) = .{};
+    var responses: std.ArrayList([]u8) = .empty;
     defer responses.deinit(allocator);
 
     if (path_item_obj.get("parameters")) |path_params_val| {
@@ -301,10 +302,10 @@ pub fn loadOperationDetailsFromFile(
 
                 const desc = getStringField(resp_obj, "description") orelse "";
 
-                var content_types: std.ArrayList([]u8) = .{};
+                var content_types: std.ArrayList([]u8) = .empty;
                 defer deinitOwnedArrayListStrings(allocator, &content_types);
 
-                var schemas: std.ArrayList([]u8) = .{};
+                var schemas: std.ArrayList([]u8) = .empty;
                 defer deinitOwnedArrayListStrings(allocator, &schemas);
 
                 if (resp_obj.get("content")) |content_val| {
@@ -465,11 +466,11 @@ fn parseJsonDocument(
 fn normalizeSpecPath(allocator: std.mem.Allocator, spec_path: []const u8) ![]u8 {
     if (isHttpUrl(spec_path)) return allocator.dupe(u8, spec_path);
     if (std.fs.path.isAbsolute(spec_path)) return allocator.dupe(u8, spec_path);
-    return std.fs.cwd().realpathAlloc(allocator, spec_path);
+    return rt.realpathAlloc(allocator, spec_path);
 }
 
 fn readUrl(allocator: std.mem.Allocator, url: []const u8) ![]u8 {
-    var client: std.http.Client = .{ .allocator = allocator };
+    var client: std.http.Client = .{ .allocator = allocator, .io = rt.io() };
     defer client.deinit();
 
     const uri = try std.Uri.parse(url);
@@ -598,7 +599,7 @@ fn summarizeSchema(
     defer resolved.deinit();
     const obj = asObject(resolved.value) orelse return allocator.dupe(u8, "unknown");
 
-    var parts: std.ArrayList([]u8) = .{};
+    var parts: std.ArrayList([]u8) = .empty;
     defer {
         for (parts.items) |p| allocator.free(p);
         parts.deinit(allocator);
@@ -763,7 +764,7 @@ fn appendComposedSchemas(
     const composed_val = obj.get(key) orelse return;
     const arr = asArray(composed_val) orelse return;
 
-    var rendered_items: std.ArrayList([]u8) = .{};
+    var rendered_items: std.ArrayList([]u8) = .empty;
     defer {
         for (rendered_items.items) |s| allocator.free(s);
         rendered_items.deinit(allocator);
@@ -781,7 +782,7 @@ fn appendComposedSchemas(
 }
 
 fn joinParts(allocator: std.mem.Allocator, parts: []const []u8) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     for (parts, 0..) |p, idx| {
@@ -793,7 +794,7 @@ fn joinParts(allocator: std.mem.Allocator, parts: []const []u8) ![]u8 {
 }
 
 fn renderStringArray(allocator: std.mem.Allocator, arr: std.json.Array) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     try out.append(allocator, '[');
@@ -933,7 +934,7 @@ fn resolveJsonPointer(allocator: std.mem.Allocator, root: std.json.Value, pointe
 }
 
 fn unescapeJsonPointerOwned(allocator: std.mem.Allocator, segment: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     var i: usize = 0;
@@ -1052,26 +1053,26 @@ fn firstNonWhitespace(s: []const u8) ?u8 {
 
 fn readFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (std.fs.path.isAbsolute(path)) {
-        const file = try std.fs.openFileAbsolute(path, .{});
-        defer file.close();
-        return file.readToEndAlloc(allocator, 32 * 1024 * 1024);
+        const file = try rt.openFileAbsolute(path, .{});
+        defer rt.close(file);
+        return rt.readToEndAlloc(file, allocator, 32 * 1024 * 1024);
     }
 
-    const file = try std.fs.cwd().openFile(path, .{});
-    defer file.close();
-    return file.readToEndAlloc(allocator, 32 * 1024 * 1024);
+    const file = try rt.openFileCwd(path, .{});
+    defer rt.close(file);
+    return rt.readToEndAlloc(file, allocator, 32 * 1024 * 1024);
 }
 
 fn fileExists(path: []const u8) bool {
-    const file = std.fs.cwd().openFile(path, .{}) catch return false;
-    file.close();
+    const file = rt.openFileCwd(path, .{}) catch return false;
+    rt.close(file);
     return true;
 }
 
 fn pathExists(path: []const u8) bool {
     if (std.fs.path.isAbsolute(path)) {
-        const file = std.fs.openFileAbsolute(path, .{}) catch return false;
-        file.close();
+        const file = rt.openFileAbsolute(path, .{}) catch return false;
+        rt.close(file);
         return true;
     }
     return fileExists(path);

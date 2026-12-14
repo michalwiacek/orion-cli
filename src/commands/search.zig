@@ -60,7 +60,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         summary: ?[]const u8,
     };
 
-    var results: std.ArrayList(Result) = .{};
+    var results: std.ArrayList(Result) = .empty;
     defer results.deinit(allocator);
 
     for (ops.items) |op| {

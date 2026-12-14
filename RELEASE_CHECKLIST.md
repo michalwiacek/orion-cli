@@ -7,7 +7,7 @@
 
 ```bash
 zig build
-zig test src/openapi_loader_integration_test.zig
+zig build test --summary all
 ```
 
 3. Update [CHANGELOG.md](./CHANGELOG.md):

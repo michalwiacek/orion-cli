@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 const loader = @import("../openapi/loader.zig");
 const cmd_cache = @import("cache.zig");
 
@@ -36,13 +37,13 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         };
         defer allocator.free(path);
 
-        const file = std.fs.openFileAbsolute(path, .{}) catch {
+        const file = rt.openFileAbsolute(path, .{}) catch {
             std.debug.print("No offline cache. Run: orion cache refresh\n", .{});
             return;
         };
-        defer file.close();
+        defer rt.close(file);
 
-        const bytes = try file.readToEndAlloc(allocator, 8 * 1024 * 1024);
+        const bytes = try rt.readToEndAlloc(file, allocator, 8 * 1024 * 1024);
         defer allocator.free(bytes);
 
         if (output_json) {

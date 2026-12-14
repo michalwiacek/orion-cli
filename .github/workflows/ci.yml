@@ -14,10 +14,10 @@ jobs:
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.15.2
+          version: 0.17.0
 
       - name: Build
         run: zig build
 
       - name: Test
-        run: zig test src/openapi_loader_integration_test.zig
+        run: zig build test --summary all

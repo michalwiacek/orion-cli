@@ -146,7 +146,7 @@ zig build install --prefix ~/.local
 
 ## Requirements
 
-- Zig 0.15.x  
+- Zig 0.17.x  
 
 ---
 
@@ -173,6 +173,35 @@ With `base_url` configured:
 ```bash
 orion call /users
 ```
+
+### Auth and headers
+
+Profiles can carry headers and auth (bearer, API-key header, cookie, OAuth2 `client_credentials`).
+Secrets are referenced, not stored: `env:VAR` or `cmd:vault kv get ...`.
+
+```json
+"profiles": {
+  "staging": {
+    "base_url": "https://api.staging.example.com",
+    "headers": { "x-tenant": "acme" },
+    "auth": {
+      "type": "oauth2_client_credentials",
+      "token_url": "https://auth.example.com/oauth2/token",
+      "client_id": "env:CLIENT_ID",
+      "client_secret": "env:CLIENT_SECRET",
+      "scope": "api/read"
+    }
+  }
+}
+```
+
+```bash
+orion call get:/me --profile staging
+orion auth status
+curl -H "$(orion auth header)" https://api.staging.example.com/me
+```
+
+Tokens are cached and refreshed before expiry. See [docs/auth.md](./docs/auth.md).
 
 ---
 

@@ -25,6 +25,16 @@ ensure_path_line() {
   } >>"$rc_file"
 }
 
+REQUIRED_ZIG="0.17"
+ZIG_VERSION="$(zig version 2>/dev/null || true)"
+case "$ZIG_VERSION" in
+  "$REQUIRED_ZIG".*) ;;
+  *)
+    echo "Zig $REQUIRED_ZIG.x required, found: ${ZIG_VERSION:-none}"
+    exit 1
+    ;;
+esac
+
 echo "Installing orion to $PREFIX ..."
 zig build install --prefix "$PREFIX"
 

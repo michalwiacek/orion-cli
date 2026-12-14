@@ -46,7 +46,7 @@ pub fn yamlToJsonWithDiagnostics(
     };
     defer deinitJsonValue(allocator, &root);
 
-    var out: std.io.Writer.Allocating = .init(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
 
     try std.json.Stringify.value(root, .{}, &out.writer);
@@ -61,7 +61,7 @@ const Parser = struct {
     fn init(allocator: std.mem.Allocator, yaml_text: []const u8) !Parser {
         var parser: Parser = .{
             .allocator = allocator,
-            .lines = .{},
+            .lines = .empty,
             .idx = 0,
         };
         errdefer parser.lines.deinit(allocator);
@@ -142,7 +142,7 @@ const Parser = struct {
             if (line.indent > indent) return error.YamlParseFailed;
             if (!isSequenceLine(line.content)) break;
 
-            const remainder = std.mem.trimLeft(u8, line.content[1..], " \t");
+            const remainder = std.mem.trimStart(u8, line.content[1..], " \t");
             self.idx += 1;
 
             var item = try self.parseSequenceItem(remainder, indent);
@@ -166,14 +166,14 @@ const Parser = struct {
     }
 
     fn parseSequenceMappingItem(self: *Parser, first_entry: MappingEntry, sequence_indent: usize) anyerror!std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj: std.json.ObjectMap = .empty;
         errdefer {
             var it_deinit = obj.iterator();
             while (it_deinit.next()) |entry| {
                 self.allocator.free(entry.key_ptr.*);
                 deinitJsonValue(self.allocator, entry.value_ptr);
             }
-            obj.deinit();
+            obj.deinit(self.allocator);
         }
 
         try self.parseAndInsertEntry(&obj, first_entry, sequence_indent);
@@ -196,14 +196,14 @@ const Parser = struct {
     }
 
     fn parseMapping(self: *Parser, indent: usize) anyerror!std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj: std.json.ObjectMap = .empty;
         errdefer {
             var it_deinit = obj.iterator();
             while (it_deinit.next()) |entry| {
                 self.allocator.free(entry.key_ptr.*);
                 deinitJsonValue(self.allocator, entry.value_ptr);
             }
-            obj.deinit();
+            obj.deinit(self.allocator);
         }
 
         while (true) {
@@ -236,7 +236,7 @@ const Parser = struct {
         errdefer deinitJsonValue(self.allocator, &value);
 
         if (obj.get(key_owned) != null) return error.YamlParseFailed;
-        try obj.put(key_owned, value);
+        try obj.put(self.allocator, key_owned, value);
     }
 
     fn parseEntryValue(self: *Parser, maybe_value: ?[]const u8, line_indent: usize) anyerror!std.json.Value {
@@ -271,7 +271,7 @@ const Parser = struct {
     }
 
     fn parseBlockScalar(self: *Parser, parent_indent: usize, style: BlockStyle) anyerror!std.json.Value {
-        var out: std.ArrayList(u8) = .{};
+        var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.allocator);
 
         var content_indent: ?usize = null;
@@ -318,7 +318,7 @@ const Parser = struct {
                 }
             }
 
-            const segment = std.mem.trimRight(u8, line.raw[content_base..], " \t");
+            const segment = std.mem.trimEnd(u8, line.raw[content_base..], " \t");
             try out.appendSlice(self.allocator, segment);
 
             wrote_non_empty = true;
@@ -439,14 +439,14 @@ const Parser = struct {
     }
 
     fn parseFlowMapping(self: *Parser, raw_value: []const u8) anyerror!std.json.Value {
-        var obj = std.json.ObjectMap.init(self.allocator);
+        var obj: std.json.ObjectMap = .empty;
         errdefer {
             var it_deinit = obj.iterator();
             while (it_deinit.next()) |entry| {
                 self.allocator.free(entry.key_ptr.*);
                 deinitJsonValue(self.allocator, entry.value_ptr);
             }
-            obj.deinit();
+            obj.deinit(self.allocator);
         }
 
         const inner = std.mem.trim(u8, raw_value[1 .. raw_value.len - 1], " \t");
@@ -523,7 +523,7 @@ const Parser = struct {
         errdefer deinitJsonValue(self.allocator, &value);
 
         if (obj.get(key_owned) != null) return error.YamlParseFailed;
-        try obj.put(key_owned, value);
+        try obj.put(self.allocator, key_owned, value);
     }
 
     fn skipEmpty(self: *Parser) void {
@@ -602,7 +602,7 @@ fn stripInlineComment(body: []const u8) []const u8 {
         }
     }
 
-    return std.mem.trimRight(u8, body[0..end], " \t");
+    return std.mem.trimEnd(u8, body[0..end], " \t");
 }
 
 fn isSequenceLine(content: []const u8) bool {
@@ -618,7 +618,7 @@ fn splitMappingEntry(line: []const u8, require_space_after_colon: bool) !?Mappin
     const key = std.mem.trim(u8, line[0..sep], " \t");
     if (key.len == 0) return error.YamlParseFailed;
 
-    const rhs = std.mem.trimLeft(u8, line[sep + 1 ..], " \t");
+    const rhs = std.mem.trimStart(u8, line[sep + 1 ..], " \t");
     return .{
         .key = key,
         .value = if (rhs.len == 0) null else rhs,
@@ -714,7 +714,7 @@ fn parseQuotedString(allocator: std.mem.Allocator, raw_value: []const u8) ![]u8 
 }
 
 fn parseSingleQuoted(allocator: std.mem.Allocator, inner: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     var i: usize = 0;
@@ -731,7 +731,7 @@ fn parseSingleQuoted(allocator: std.mem.Allocator, inner: []const u8) ![]u8 {
 }
 
 fn parseDoubleQuoted(allocator: std.mem.Allocator, inner: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .{};
+    var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
 
     var i: usize = 0;
@@ -805,7 +805,7 @@ fn deinitJsonValue(allocator: std.mem.Allocator, value: *std.json.Value) void {
                 allocator.free(entry.key_ptr.*);
                 deinitJsonValue(allocator, entry.value_ptr);
             }
-            obj.deinit();
+            obj.deinit(allocator);
         },
         else => {},
     }

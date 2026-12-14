@@ -1,4 +1,5 @@
 const std = @import("std");
+const rt = @import("../rt.zig");
 
 const OutputMode = enum {
     text,
@@ -59,7 +60,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
     const history_path = try historyFilePath(allocator);
     defer allocator.free(history_path);
 
-    const file = std.fs.openFileAbsolute(history_path, .{}) catch |err| switch (err) {
+    const file = rt.openFileAbsolute(history_path, .{}) catch |err| switch (err) {
         error.FileNotFound => {
             if (output == .json) {
                 std.debug.print("[]\n", .{});
@@ -70,12 +71,12 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8) !void {
         },
         else => return err,
     };
-    defer file.close();
+    defer rt.close(file);
 
-    const bytes = try file.readToEndAlloc(allocator, 8 * 1024 * 1024);
+    const bytes = try rt.readToEndAlloc(file, allocator, 8 * 1024 * 1024);
     defer allocator.free(bytes);
 
-    var entries: std.ArrayList(Entry) = .{};
+    var entries: std.ArrayList(Entry) = .empty;
     defer {
         for (entries.items) |*entry| entry.deinit(allocator);
         entries.deinit(allocator);
@@ -133,7 +134,7 @@ fn printHistoryJson(allocator: std.mem.Allocator, entries: []const Entry, limit:
         body_source: []const u8,
     };
 
-    var out: std.ArrayList(JsonEntry) = .{};
+    var out: std.ArrayList(JsonEntry) = .empty;
     defer out.deinit(allocator);
 
     var shown: usize = 0;
@@ -163,7 +164,7 @@ fn historyFilePath(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
-    var cwd = try std.process.getCwdAlloc(allocator);
+    var cwd = try rt.getCwdAlloc(allocator);
     errdefer allocator.free(cwd);
 
     while (true) {
@@ -187,7 +188,7 @@ fn findNearestOrionDir(allocator: std.mem.Allocator) !?[]u8 {
 }
 
 fn dirExistsAbsolute(path: []const u8) bool {
-    var dir = std.fs.openDirAbsolute(path, .{}) catch return false;
-    dir.close();
+    const dir = rt.openDirAbsolute(path, .{}) catch return false;
+    rt.close(dir);
     return true;
 }
